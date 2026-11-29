@@ -1,0 +1,486 @@
+use nice_plug::prelude::*;
+use nice_plug_egui::EguiEditorState;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
+
+pub mod compressor;
+pub mod dynamics;
+mod editor;
+
+use compressor::{Compressor, Settings, MAX_CHANNELS, MAX_LOOKAHEAD_MS};
+use dynamics::detector::Detection;
+use dynamics::gain_computer::GainComputer;
+use dynamics::{gain_to_db, FLOOR_DB};
+
+/// How many points the gain reduction history keeps: one every 10 ms, so about 4 seconds.
+pub const GRAPH_LENGTH: usize = 400;
+/// Ratio values at or above this are ∞:1.
+pub const RATIO_INFINITE: f32 = 40.0;
+
+/// What the audio thread hands to the editor. Levels are in dB.
+pub struct Shared {
+    /// The peak of each input and output channel since the editor last read it. The editor
+    /// swaps them back to the floor, so peaks between frames aren't lost.
+    pub input_peak: [AtomicF32; MAX_CHANNELS],
+    pub output_peak: [AtomicF32; MAX_CHANNELS],
+    /// The deepest gain reduction since the editor last read it.
+    pub gain_reduction: AtomicF32,
+    /// The detector's highest level in the last block, for the dot on the transfer curve.
+    pub level: AtomicF32,
+    pub channels: AtomicUsize,
+    /// Whether the host feeds the sidechain input anything.
+    pub sidechain_connected: AtomicBool,
+    /// The latency of the lookahead, in seconds.
+    pub latency_seconds: AtomicF32,
+    /// The input's peak and the deepest gain reduction for each 10 ms, in rings that
+    /// `graph_head` points one past the end of.
+    pub graph_input: Box<[AtomicF32]>,
+    pub graph_reduction: Box<[AtomicF32]>,
+    pub graph_head: AtomicUsize,
+}
+
+impl Default for Shared {
+    fn default() -> Self {
+        let floor = || AtomicF32::new(FLOOR_DB);
+        Self {
+            input_peak: [floor(), floor()],
+            output_peak: [floor(), floor()],
+            gain_reduction: AtomicF32::new(0.0),
+            level: floor(),
+            channels: AtomicUsize::new(2),
+            sidechain_connected: AtomicBool::new(false),
+            latency_seconds: AtomicF32::new(0.0),
+            graph_input: (0..GRAPH_LENGTH).map(|_| floor()).collect(),
+            graph_reduction: (0..GRAPH_LENGTH).map(|_| AtomicF32::new(0.0)).collect(),
+            graph_head: AtomicUsize::new(0),
+        }
+    }
+}
+
+fn store_max(atomic: &AtomicF32, value: f32) {
+    if value > atomic.load(Ordering::Relaxed) {
+        atomic.store(value, Ordering::Relaxed);
+    }
+}
+
+fn store_min(atomic: &AtomicF32, value: f32) {
+    if value < atomic.load(Ordering::Relaxed) {
+        atomic.store(value, Ordering::Relaxed);
+    }
+}
+
+#[derive(Enum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DetectionParam {
+    #[id = "peak"]
+    #[name = "Peak"]
+    Peak,
+    #[id = "rms"]
+    #[name = "RMS"]
+    Rms,
+}
+
+#[derive(Params)]
+pub struct CompressorParams {
+    #[id = "threshold"]
+    pub threshold: FloatParam,
+    /// 1:1 up to [`RATIO_INFINITE`], which is ∞:1.
+    #[id = "ratio"]
+    pub ratio: FloatParam,
+    /// The width of the soft knee, centred on the threshold. Zero is a hard knee.
+    #[id = "knee"]
+    pub knee: FloatParam,
+    #[id = "attack"]
+    pub attack: FloatParam,
+    #[id = "release"]
+    pub release: FloatParam,
+    /// Program-dependent release in place of the Release knob.
+    #[id = "auto_release"]
+    pub auto_release: BoolParam,
+    #[id = "detection"]
+    pub detection: EnumParam<DetectionParam>,
+    #[id = "makeup"]
+    pub makeup: FloatParam,
+    /// Makeup worked out from the curve, in place of the Makeup knob.
+    #[id = "auto_makeup"]
+    pub auto_makeup: BoolParam,
+    /// The compressed sound over the dry one, for parallel compression.
+    #[id = "mix"]
+    pub mix: FloatParam,
+    #[id = "link"]
+    pub link: FloatParam,
+    /// Detect on the sidechain input instead of the main input.
+    #[id = "sidechain"]
+    pub sidechain: BoolParam,
+    #[id = "sc_hpf"]
+    pub sidechain_hpf: BoolParam,
+    #[id = "sc_hpf_freq"]
+    pub sidechain_hpf_freq: FloatParam,
+    /// Hear the (filtered) sidechain.
+    #[id = "sc_listen"]
+    pub listen: BoolParam,
+    #[id = "lookahead"]
+    pub lookahead: FloatParam,
+}
+
+fn percent(name: &str, default: f32) -> FloatParam {
+    FloatParam::new(name, default, FloatRange::Linear { min: 0.0, max: 1.0 })
+        .with_smoother(SmoothingStyle::Linear(30.0))
+        .with_unit("%")
+        .with_value_to_string(formatters::v2s_f32_percentage(0))
+        .with_string_to_value(formatters::s2v_f32_percentage())
+}
+
+fn milliseconds(name: &str, default: f32, min: f32, max: f32) -> FloatParam {
+    FloatParam::new(name, default, FloatRange::Skewed { min, max, factor: FloatRange::skew_factor(-2.0) })
+        .with_unit(" ms")
+        .with_value_to_string(Arc::new(|v| if v < 10.0 { format!("{v:.2}") } else if v < 100.0 { format!("{v:.1}") } else { format!("{v:.0}") }))
+}
+
+/// "4.0:1", or "∞:1" at the top of the range.
+pub fn ratio_to_string(ratio: f32) -> String {
+    if ratio >= RATIO_INFINITE {
+        "∞:1".to_owned()
+    } else if ratio < 10.0 {
+        format!("{ratio:.1}:1")
+    } else {
+        format!("{ratio:.0}:1")
+    }
+}
+
+fn string_to_ratio(text: &str) -> Option<f32> {
+    let text = text.trim().trim_end_matches(":1").trim();
+    if matches!(text, "∞" | "inf" | "Inf") {
+        Some(RATIO_INFINITE)
+    } else {
+        text.parse().ok()
+    }
+}
+
+/// The ratio a parameter value means: the top of the range is ∞.
+pub fn ratio_value(param: f32) -> f32 {
+    if param >= RATIO_INFINITE {
+        f32::INFINITY
+    } else {
+        param
+    }
+}
+
+impl Default for CompressorParams {
+    fn default() -> Self {
+        Self {
+            threshold: FloatParam::new("Threshold", -18.0, FloatRange::Linear { min: -60.0, max: 0.0 })
+                .with_smoother(SmoothingStyle::Linear(20.0))
+                .with_step_size(0.1)
+                .with_unit(" dB"),
+            ratio: FloatParam::new(
+                "Ratio",
+                4.0,
+                FloatRange::Skewed { min: 1.0, max: RATIO_INFINITE, factor: FloatRange::skew_factor(-2.0) },
+            )
+            .with_step_size(0.1)
+            .with_value_to_string(Arc::new(ratio_to_string))
+            .with_string_to_value(Arc::new(string_to_ratio)),
+            knee: FloatParam::new("Knee", 6.0, FloatRange::Linear { min: 0.0, max: 24.0 })
+                .with_step_size(0.1)
+                .with_unit(" dB"),
+            attack: milliseconds("Attack", 10.0, 0.05, 250.0),
+            release: milliseconds("Release", 150.0, 5.0, 2_500.0),
+            auto_release: BoolParam::new("Auto release", false),
+            detection: EnumParam::new("Detection", DetectionParam::Peak),
+            makeup: FloatParam::new("Makeup", 0.0, FloatRange::Linear { min: -12.0, max: 24.0 })
+                .with_smoother(SmoothingStyle::Linear(30.0))
+                .with_step_size(0.1)
+                .with_unit(" dB"),
+            auto_makeup: BoolParam::new("Auto makeup", false),
+            mix: percent("Mix", 1.0),
+            link: percent("Stereo link", 1.0),
+            sidechain: BoolParam::new("External sidechain", false),
+            sidechain_hpf: BoolParam::new("Sidechain filter", false),
+            sidechain_hpf_freq: FloatParam::new(
+                "Sidechain filter frequency",
+                100.0,
+                FloatRange::Skewed { min: 20.0, max: 1_000.0, factor: FloatRange::skew_factor(-1.5) },
+            )
+            .with_step_size(1.0)
+            .with_unit(" Hz"),
+            listen: BoolParam::new("Sidechain listen", false),
+            lookahead: FloatParam::new("Lookahead", 0.0, FloatRange::Linear { min: 0.0, max: MAX_LOOKAHEAD_MS })
+                .with_step_size(0.1)
+                .with_unit(" ms"),
+        }
+    }
+}
+
+impl CompressorParams {
+    /// The static curve the knobs set, without smoothing.
+    pub fn curve(&self) -> GainComputer {
+        GainComputer {
+            threshold_db: self.threshold.value(),
+            ratio: ratio_value(self.ratio.value()),
+            knee_db: self.knee.value(),
+        }
+    }
+
+    /// The settings for the next sample, with the smoothed values advanced by one.
+    fn next_settings(&self) -> Settings {
+        Settings {
+            curve: GainComputer {
+                threshold_db: self.threshold.smoothed.next(),
+                ratio: ratio_value(self.ratio.value()),
+                knee_db: self.knee.value(),
+            },
+            attack_ms: self.attack.value(),
+            release_ms: self.release.value(),
+            auto_release: self.auto_release.value(),
+            detection: match self.detection.value() {
+                DetectionParam::Peak => Detection::Peak,
+                DetectionParam::Rms => Detection::Rms,
+            },
+            makeup_db: self.makeup.smoothed.next(),
+            auto_makeup: self.auto_makeup.value(),
+            mix: self.mix.smoothed.next(),
+            link: self.link.smoothed.next(),
+            sidechain_hpf_hz: self.sidechain_hpf.value().then(|| self.sidechain_hpf_freq.value()),
+            listen: self.listen.value(),
+            lookahead_ms: self.lookahead.value(),
+        }
+    }
+}
+
+pub struct OpenCompressor {
+    params: Arc<CompressorParams>,
+    editor_state: Arc<EguiEditorState>,
+    shared: Arc<Shared>,
+    /// Created in `activate()`, once the sample rate is known.
+    compressor: Option<Compressor>,
+    sample_rate: f32,
+    /// The input's peak and the deepest gain reduction since the last graph point, and how
+    /// many samples they cover.
+    graph_input: f32,
+    graph_reduction: f32,
+    graph_count: usize,
+}
+
+impl Default for OpenCompressor {
+    fn default() -> Self {
+        Self {
+            params: Arc::new(CompressorParams::default()),
+            editor_state: editor::default_state(),
+            shared: Arc::new(Shared::default()),
+            compressor: None,
+            sample_rate: 48_000.0,
+            graph_input: 0.0,
+            graph_reduction: 0.0,
+            graph_count: 0,
+        }
+    }
+}
+
+impl OpenCompressor {
+    fn publish_latency(&self, samples: usize) {
+        self.shared.latency_seconds.store(samples as f32 / self.sample_rate, Ordering::Relaxed);
+    }
+}
+
+/// The main input and output with a sidechain input of the same width.
+const fn layout(channels: u32, sidechain: &'static [NonZeroU32]) -> AudioIOLayout {
+    AudioIOLayout {
+        main_input_channels: NonZeroU32::new(channels),
+        main_output_channels: NonZeroU32::new(channels),
+        aux_input_ports: sidechain,
+        names: PortNames {
+            layout: None,
+            main_input: Some("Input"),
+            main_output: Some("Output"),
+            aux_inputs: &["Sidechain"],
+            aux_outputs: &[],
+        },
+        ..AudioIOLayout::const_default()
+    }
+}
+
+impl Plugin for OpenCompressor {
+    const NAME: &'static str = "Open Compressor";
+    const VENDOR: &'static str = "hamelatoire";
+    const URL: &'static str = "";
+    const EMAIL: &'static str = "";
+    const VERSION: &'static str = env!("CARGO_PKG_VERSION");
+
+    const AUDIO_IO_LAYOUTS: &'static [AudioIOLayout] = &[
+        layout(2, &[new_nonzero_u32(2)]),
+        layout(1, &[new_nonzero_u32(1)]),
+    ];
+
+    const SAMPLE_ACCURATE_AUTOMATION: bool = false;
+
+    type Editor = editor::Editor;
+    type SysExMessage = ();
+    type BackgroundTask = ();
+
+    fn params(&self) -> Arc<dyn Params> {
+        self.params.clone()
+    }
+
+    fn editor(&mut self, _async_executor: AsyncExecutor<Self>) -> Option<Self::Editor> {
+        editor::create(self.editor_state.clone(), self.params.clone(), self.shared.clone())
+    }
+
+    fn activate(
+        &mut self,
+        audio_io_layout: &AudioIOLayout,
+        buffer_config: &BufferConfig,
+        context: &mut impl ActivateContext<Self>,
+    ) -> bool {
+        self.sample_rate = buffer_config.sample_rate;
+        let mut compressor = Compressor::new(self.sample_rate);
+        compressor.set(&self.params.next_settings());
+        context.set_latency_samples(compressor.latency() as u32);
+        self.publish_latency(compressor.latency());
+        self.compressor = Some(compressor);
+        let channels = audio_io_layout.main_output_channels.map_or(2, |c| c.get() as usize);
+        self.shared.channels.store(channels.min(MAX_CHANNELS), Ordering::Relaxed);
+        true
+    }
+
+    fn reset(&mut self) {
+        if let Some(compressor) = self.compressor.as_mut() {
+            compressor.reset();
+        }
+    }
+
+    fn process(
+        &mut self,
+        buffer: &mut Buffer,
+        aux: &mut AuxiliaryBuffers,
+        context: &mut impl ProcessContext<Self>,
+    ) -> ProcessStatus {
+        let Some(mut compressor) = self.compressor.take() else {
+            return ProcessStatus::Normal;
+        };
+        let params = self.params.clone();
+        let shared = self.shared.clone();
+        let latency = compressor.latency();
+        let graph_block = (self.sample_rate / 100.0) as usize;
+
+        let sidechain = aux.inputs.first().map(|b| b.as_slice_immutable()).filter(|s| !s.is_empty());
+        let external = params.sidechain.value() && sidechain.is_some();
+        let connected = sidechain.is_some_and(|s| s.iter().any(|c| c.iter().any(|&x| x != 0.0)));
+        if connected {
+            shared.sidechain_connected.store(true, Ordering::Relaxed);
+        }
+
+        let mut input = [0.0; MAX_CHANNELS];
+        let mut key = [0.0; MAX_CHANNELS];
+        let mut output = [0.0; MAX_CHANNELS];
+        let mut in_peak = [0.0f32; MAX_CHANNELS];
+        let mut out_peak = [0.0f32; MAX_CHANNELS];
+        let mut deepest = 0.0f32;
+        let mut level = FLOOR_DB;
+        for (i, mut samples) in buffer.iter_samples().enumerate() {
+            compressor.set(&params.next_settings());
+            let channels = samples.len().min(MAX_CHANNELS);
+            for c in 0..channels {
+                input[c] = samples.get_mut(c).copied().unwrap_or(0.0);
+                in_peak[c] = in_peak[c].max(input[c].abs());
+            }
+            let key_channels = match (external, sidechain) {
+                (true, Some(sc)) => {
+                    let n = sc.len().min(MAX_CHANNELS);
+                    for (c, k) in key[..n].iter_mut().enumerate() {
+                        *k = sc[c].get(i).copied().unwrap_or(0.0);
+                    }
+                    n
+                }
+                _ => {
+                    key[..channels].copy_from_slice(&input[..channels]);
+                    channels
+                }
+            };
+            let frame = compressor.process(&input[..channels], &key[..key_channels], &mut output[..channels]);
+            for c in 0..channels {
+                if let Some(sample) = samples.get_mut(c) {
+                    *sample = output[c];
+                }
+                out_peak[c] = out_peak[c].max(output[c].abs());
+            }
+            deepest = deepest.min(frame.gain_reduction_db);
+            level = level.max(frame.level_db);
+
+            self.graph_input = self.graph_input.max(input[..channels].iter().fold(0.0, |m, x| m.max(x.abs())));
+            self.graph_reduction = self.graph_reduction.min(frame.gain_reduction_db);
+            self.graph_count += 1;
+            if self.graph_count >= graph_block {
+                let head = shared.graph_head.load(Ordering::Relaxed);
+                shared.graph_input[head].store(gain_to_db(self.graph_input), Ordering::Relaxed);
+                shared.graph_reduction[head].store(self.graph_reduction, Ordering::Relaxed);
+                shared.graph_head.store((head + 1) % GRAPH_LENGTH, Ordering::Relaxed);
+                self.graph_input = 0.0;
+                self.graph_reduction = 0.0;
+                self.graph_count = 0;
+            }
+        }
+
+        if compressor.latency() != latency {
+            context.set_latency_samples(compressor.latency() as u32);
+            self.publish_latency(compressor.latency());
+        }
+        for c in 0..MAX_CHANNELS {
+            store_max(&shared.input_peak[c], gain_to_db(in_peak[c]));
+            store_max(&shared.output_peak[c], gain_to_db(out_peak[c]));
+        }
+        store_min(&shared.gain_reduction, deepest);
+        shared.level.store(level, Ordering::Relaxed);
+        self.compressor = Some(compressor);
+        ProcessStatus::Normal
+    }
+}
+
+impl ClapPlugin for OpenCompressor {
+    const CLAP_ID: &'static str = "com.hamelatoire.compressor";
+    const CLAP_DESCRIPTION: Option<&'static str> =
+        Some("A compressor with soft knee, sidechain, lookahead and parallel mix");
+    const CLAP_MANUAL_URL: Option<&'static str> = None;
+    const CLAP_SUPPORT_URL: Option<&'static str> = None;
+    const CLAP_FEATURES: &'static [ClapFeature] = &[
+        ClapFeature::AudioEffect,
+        ClapFeature::Compressor,
+        ClapFeature::Mono,
+        ClapFeature::Stereo,
+    ];
+}
+
+impl Vst3Plugin for OpenCompressor {
+    const VST3_CLASS_ID: [u8; 16] = *b"HamelatoireCompr";
+    const VST3_SUBCATEGORIES: &'static [Vst3SubCategory] =
+        &[Vst3SubCategory::Fx, Vst3SubCategory::Dynamics];
+}
+
+nice_export_clap!(OpenCompressor);
+nice_export_vst3!(OpenCompressor);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ratio_text_round_trips() {
+        assert_eq!(ratio_to_string(4.0), "4.0:1");
+        assert_eq!(ratio_to_string(20.0), "20:1");
+        assert_eq!(ratio_to_string(RATIO_INFINITE), "∞:1");
+        assert_eq!(string_to_ratio("4:1"), Some(4.0));
+        assert_eq!(string_to_ratio("∞:1"), Some(RATIO_INFINITE));
+        assert!(ratio_value(RATIO_INFINITE).is_infinite());
+        assert_eq!(ratio_value(2.5), 2.5);
+    }
+
+    #[test]
+    fn default_params_report_no_latency() {
+        let params = CompressorParams::default();
+        let compressor = {
+            let mut c = Compressor::new(48_000.0);
+            c.set(&params.next_settings());
+            c
+        };
+        assert_eq!(compressor.latency(), 0);
+    }
+}

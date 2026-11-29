@@ -1,0 +1,134 @@
+# Open Compressor
+
+A compressor in the style of a stock DAW compressor, in VST3 and CLAP formats (plus Audio Unit
+on macOS), written in Rust with [nice-plug](https://codeberg.org/RustAudio/nice-plug) and egui.
+
+<img src="docs/screenshots/plugin.png" alt="Open Compressor compressing a drum loop: the transfer curve with a 4:1 soft knee and the level dot on it, four seconds of gain reduction under the input level, input, gain reduction and output meters, and two rows of knobs with the detection, auto and sidechain switches" width="760">
+
+- **Threshold** from -60 to 0 dB, **Ratio** from 1:1 to **∞:1**, and a **soft Knee** up to
+  24 dB wide.
+- **Attack** from 0.05 to 250 ms and **Release** from 5 ms to 2.5 s, or **Auto release**,
+  which recovers fast from short peaks and slowly from sustained compression.
+- **Peak** or **RMS** detection.
+- **Makeup** gain, or **Auto makeup** worked out from the curve.
+- **Mix** of the compressed sound with the dry one, for parallel compression.
+- **Stereo link** from 0 % (each side on its own) to 100 % (the same gain reduction on both).
+- An **external sidechain** input (route a track to it in your host), with a **sidechain
+  high-pass filter** from 20 Hz to 1 kHz and **SC listen** to hear it.
+- **Lookahead** up to 10 ms, reported to the host as latency.
+- A **transfer curve** with the detector's level moving along it (drag it up or down to set the
+  threshold), **input and output meters**, a **gain reduction meter** and a four-second
+  **gain reduction graph** over the input's level.
+- Mono or stereo. Drag the corner to resize the window. Drag a knob up or down to turn it, hold
+  Shift for fine steps, and double-click to reset it.
+
+## How it works
+
+The compressor is feed-forward and works in decibels: the sidechain (the input itself, or the
+external one) passes the optional high-pass filter, the detector measures its level (peak, or
+RMS over 10 ms), the stereo link blends the channels' levels, the gain computer's soft-knee
+curve turns the level into a gain reduction, and the attack and release smooth that gain
+reduction before it's applied to the audio, delayed by the lookahead. Each of those steps is
+its own module in [`src/dynamics/`](src/dynamics) with its own tests;
+[`src/compressor.rs`](src/compressor.rs) wires them together. Everything is allocated before
+playback starts, so the audio thread never allocates.
+
+Decisions behind the design, and the alternatives that were turned down, are recorded in
+[`docs/adr/`](docs/adr). Check there before changing how something works. An ADR marked
+`proposed` isn't built on `main` yet.
+
+## Building
+
+```sh
+cargo xtask bundle compressor --release
+```
+
+This writes `target/bundled/Compressor.vst3` and `Compressor.clap`. On Windows, copy them to
+`C:\Program Files\Common Files\VST3` and `C:\Program Files\Common Files\CLAP`, or use the
+installer below.
+
+Every push to `main` and every pull request is built for Windows, Linux and macOS (universal:
+Apple Silicon and Intel) by `.github/workflows/build.yml`. The bundles are attached to each run
+as artifacts. A pull request that only changes the website or documentation (`site/`, `docs/`,
+`.claude/`, `.github/workflows/pages.yml` or any `.md` file) skips the build steps, so its
+required checks pass at once.
+
+The macOS build also has `Compressor.component`, an Audio Unit for Logic, GarageBand and other
+hosts that only load Audio Units. It's the CLAP wrapped with
+[clap-wrapper](https://github.com/free-audio/clap-wrapper), with the CLAP inside it, so it works
+on its own. To build it on a Mac, run `./au/build.sh` after
+`cargo xtask bundle-universal compressor --release`. CI checks it with Apple's `auval`.
+
+The macOS builds aren't signed, so macOS blocks them at first. After copying them to
+`~/Library/Audio/Plug-Ins/VST3`, `~/Library/Audio/Plug-Ins/CLAP` and
+`~/Library/Audio/Plug-Ins/Components`, clear the quarantine flag with
+`xattr -dr com.apple.quarantine` on each bundle.
+
+There's also a standalone app:
+
+```sh
+cargo run --release --bin compressor-standalone -- --input-device ""
+```
+
+An empty `--input-device` lists the available inputs. Pass one of the names to compress it. If
+WASAPI complains about the buffer size, pass `--sample-rate` and `--period-size` to match the
+interface, such as `--sample-rate 44100 --period-size 1024`. The standalone can't report its
+latency, so with lookahead its output is late, and its CPAL backends have no sidechain input.
+
+### Installing on Windows with the wizard
+
+Download `open-compressor-<version>-windows-setup.exe` from the
+[latest release](https://github.com/hamelatoire-plugins/open-compressor/releases/latest) and run
+it. It asks for administrator rights, then has a checkbox for each format: VST3 goes to
+`C:\Program Files\Common Files\VST3` and CLAP to `C:\Program Files\Common Files\CLAP`. Run it
+again to update. The installer isn't signed, so SmartScreen may warn about it. Choose
+"More info", then "Run anyway".
+
+To build the installer yourself, install [Inno Setup](https://jrsoftware.org/isinfo.php) 6,
+bundle the plugin, then run `installer/windows/build.ps1`:
+
+```powershell
+cargo xtask bundle compressor --release
+./installer/windows/build.ps1
+```
+
+It writes the installer to `target/installer/`.
+
+## Tests
+
+```sh
+cargo test --lib
+```
+
+The tests check the static curve against the published soft-knee formula over a range of
+thresholds, ratios (∞:1 included) and knees, that the attack and release reach 63 % in their
+time constants, that auto release recovers fast after a peak and slowly after sustained
+compression, the peak and RMS detectors on sines, the stereo link, the sidechain filter's
+response, that a steady tone settles on the curve, that the reported latency matches the
+lookahead and that dry and compressed sound are delayed alike, that lookahead catches the start
+of a burst, the dry/wet mix, the external sidechain, auto makeup, and that processing never
+allocates.
+
+## Releases
+
+To publish a [release](https://github.com/hamelatoire-plugins/open-compressor/releases), add a
+label to the pull request before merging it:
+
+| Label           | Example         |
+| --------------- | --------------- |
+| `release:patch` | 0.1.4 → 0.1.5   |
+| `release:minor` | 0.1.4 → 0.2.0   |
+| `release:major` | 0.1.4 → 1.0.0   |
+
+A merge without one of these labels publishes nothing. The release has the VST3 and CLAP
+bundles for Windows, Linux and macOS attached, the Audio Unit in the macOS zip, and the Windows
+installer. To publish a specific version, push a tag such as `v0.2.0`. See
+[ADR 0009](docs/adr/0009-release-label-on-the-pull-request.md).
+
+After a release, run `/update-website` in Claude Code. The skill in
+`.claude/skills/update-website/` compares the site in `site/` with what the release contains,
+then opens a pull request for whatever is out of date.
+
+## Licence
+
+GPL-3.0-or-later; see `COPYING`.
