@@ -16,14 +16,14 @@ Check changes to the editor in a host or the standalone, since the tests only co
 
 - `src/dynamics/`: the building blocks (ADR 0003), each with its own tests: `detector.rs` (peak/RMS, stereo link), `gain_computer.rs` (the soft-knee curve), `envelope.rs` (attack, release, auto release, ADR 0004), `filter.rs` (sidechain high-pass) and `delay.rs` (lookahead). Keep them independent of each other and of the plugin: the family's limiter, gate and de-esser use the same blocks.
 - `src/compressor.rs`: the blocks wired together, auto makeup (ADR 0005), sidechain routing (ADR 0006) and the lookahead's latency (ADR 0007).
-- `src/lib.rs`: parameters, the sidechain bus, latency reporting and what the editor reads. `src/editor.rs`: the window.
+- `src/lib.rs`: parameters, the sidechain bus, latency reporting and what the editor reads. `src/editor.rs`: the window, with its simple and advanced views (ADR 0012). A new control goes in one view or the other; an advanced-only one also goes in `CompressorParams::hidden_changes`.
 
 ## Rules the code depends on
 
 - **Real-time safe `process`:** allocate every buffer in `Compressor::new`, and never lock on the audio thread. `assert_process_allocs` fails debug builds that allocate in `process`, and `processing_never_allocates` makes the same check in the tests; keep it passing.
 - **The latency is the lookahead** (ADR 0007): the plugin reports it whenever it changes. Anything else that delays the audio must be added to `Compressor::latency`.
 - **The curve the editor draws is the one applied:** both use `GainComputer`, and `static_curve_matches_the_formula` checks it against the published formula.
-- **Saved identities are permanent:** hosts save the parameter `#[id]`s, the `DetectionParam` variant `#[id]`s, `CLAP_ID`, `VST3_CLASS_ID`, the AU's manufacturer and subtype codes in `au/CMakeLists.txt` (ADR 0011) and the installer's `AppId` (ADR 0010). Renaming one breaks every saved session or install, so add new ones beside the old ones.
+- **Saved identities are permanent:** hosts save the parameter `#[id]`s, the `DetectionParam` variant `#[id]`s, the `advanced_view` persist key (ADR 0012), `CLAP_ID`, `VST3_CLASS_ID`, the AU's manufacturer and subtype codes in `au/CMakeLists.txt` (ADR 0011) and the installer's `AppId` (ADR 0010). Renaming one breaks every saved session or install, so add new ones beside the old ones.
 - **GPL-3.0-or-later:** the project's licence (ADR 0002). A new dependency needs a GPL-compatible licence.
 
 ## Pull requests

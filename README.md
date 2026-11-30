@@ -3,7 +3,14 @@
 A compressor in the style of a stock DAW compressor, in VST3 and CLAP formats (plus Audio Unit
 on macOS), written in Rust with [nice-plug](https://codeberg.org/RustAudio/nice-plug) and egui.
 
-<img src="docs/screenshots/plugin.png" alt="Open Compressor compressing a drum loop: the transfer curve with a 4:1 soft knee and the level dot on it, four seconds of gain reduction under the input level, input, gain reduction and output meters, and two rows of knobs with the detection, auto and sidechain switches" width="760">
+<img src="docs/screenshots/plugin.png" alt="Open Compressor's simple view compressing a drum loop: the transfer curve with a 4:1 soft knee and the level dot on it, four seconds of gain reduction under the input level, input, gain reduction and output meters, and one row of knobs (threshold, ratio, attack, release, makeup, mix) with the auto release and auto makeup switches" width="760">
+
+- **Simple and advanced views.** The simple view shows the six knobs most mixes need. The
+  advanced view adds knee, detection, stereo link, lookahead and the sidechain. Hidden controls
+  keep working, and the simple view names any that are changed, so nothing shapes the sound
+  out of sight. The view is saved with the session.
+
+<img src="docs/screenshots/advanced.png" alt="Open Compressor's advanced view: two rows of knobs adding knee, stereo link, lookahead and the sidechain filter, and the detection, auto and sidechain switches" width="760">
 
 - **Threshold** from -60 to 0 dB, **Ratio** from 1:1 to **∞:1**, and a **soft Knee** up to
   24 dB wide.
