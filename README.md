@@ -12,6 +12,10 @@ on macOS), written in Rust with [nice-plug](https://codeberg.org/RustAudio/nice-
 
 <img src="docs/screenshots/advanced.png" alt="Open Compressor's advanced view: two rows of knobs adding knee, stereo link, lookahead and the sidechain filter, and the detection, auto and sidechain switches" width="760">
 
+- **Factory presets** in the header, in both views: Vocal Leveler, Drum Bus Glue, Punchy Snare,
+  Parallel Smash, Bass Control, Gentle Master and Peak Catcher. A preset sets every control
+  except the external sidechain and SC listen, goes through the host so it can be undone, and
+  the menu shows "Custom" once you move a knob.
 - **Threshold** from -60 to 0 dB, **Ratio** from 1:1 to **∞:1**, and a **soft Knee** up to
   24 dB wide.
 - **Attack** from 0.05 to 250 ms and **Release** from 5 ms to 2.5 s, or **Auto release**,
@@ -113,8 +117,9 @@ time constants, that auto release recovers fast after a peak and slowly after su
 compression, the peak and RMS detectors on sines, the stereo link, the sidechain filter's
 response, that a steady tone settles on the curve, that the reported latency matches the
 lookahead and that dry and compressed sound are delayed alike, that lookahead catches the start
-of a burst, the dry/wet mix, the external sidechain, auto makeup, and that processing never
-allocates.
+of a burst, the dry/wet mix, the external sidechain, auto makeup, that processing never
+allocates, and that every factory preset names real parameters in range, compresses without
+NaNs and is recognised until a knob moves.
 
 ## Releases
 

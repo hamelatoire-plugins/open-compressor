@@ -17,6 +17,7 @@ Check changes to the editor in a host or the standalone, since the tests only co
 - `src/dynamics/`: the building blocks (ADR 0003), each with its own tests: `detector.rs` (peak/RMS, stereo link), `gain_computer.rs` (the soft-knee curve), `envelope.rs` (attack, release, auto release, ADR 0004), `filter.rs` (sidechain high-pass) and `delay.rs` (lookahead). Keep them independent of each other and of the plugin: the family's limiter, gate and de-esser use the same blocks.
 - `src/compressor.rs`: the blocks wired together, auto makeup (ADR 0005), sidechain routing (ADR 0006) and the lookahead's latency (ADR 0007).
 - `src/lib.rs`: parameters, the sidechain bus, latency reporting and what the editor reads. `src/editor.rs`: the window, with its simple and advanced views (ADR 0012). A new control goes in one view or the other; an advanced-only one also goes in `CompressorParams::hidden_changes`.
+- `src/presets.rs`: the factory presets and the menu's logic (ADR 0013). A new parameter goes back to its default when a preset is applied; give it a value in the presets that need one, or add it to `KEPT` if presets should leave it alone.
 
 ## Rules the code depends on
 
