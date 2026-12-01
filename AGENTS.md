@@ -24,7 +24,7 @@ Check changes to the editor in a host or the standalone, since the tests only co
 - **Real-time safe `process`:** allocate every buffer in `Compressor::new`, and never lock on the audio thread. `assert_process_allocs` fails debug builds that allocate in `process`, and `processing_never_allocates` makes the same check in the tests; keep it passing.
 - **The latency is the lookahead** (ADR 0007): the plugin reports it whenever it changes. Anything else that delays the audio must be added to `Compressor::latency`.
 - **The curve the editor draws is the one applied:** both use `GainComputer`, and `static_curve_matches_the_formula` checks it against the published formula.
-- **Saved identities are permanent:** hosts save the parameter `#[id]`s, the `DetectionParam` variant `#[id]`s, the `advanced_view` persist key (ADR 0012), `CLAP_ID`, `VST3_CLASS_ID`, the AU's manufacturer and subtype codes in `au/CMakeLists.txt` (ADR 0011) and the installer's `AppId` (ADR 0010). Renaming one breaks every saved session or install, so add new ones beside the old ones.
+- **Saved identities are permanent:** hosts save the parameter `#[id]`s, the `DetectionParam` variant `#[id]`s, the `advanced_view` persist key (ADR 0012), `CLAP_ID`, `VST3_CLASS_ID`, the AU's manufacturer and subtype codes in `au/CMakeLists.txt` (ADR 0011), the installer's `AppId` (ADR 0010) and the macOS package identifiers (ADR 0014). Renaming one breaks every saved session or install, so add new ones beside the old ones.
 - **GPL-3.0-or-later:** the project's licence (ADR 0002). A new dependency needs a GPL-compatible licence.
 
 ## Pull requests
