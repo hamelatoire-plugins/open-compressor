@@ -6,6 +6,7 @@ use std::sync::Arc;
 pub mod compressor;
 pub mod dynamics;
 mod editor;
+pub mod presets;
 
 use compressor::{Compressor, Settings, MAX_CHANNELS, MAX_LOOKAHEAD_MS};
 use dynamics::detector::Detection;
@@ -529,6 +530,78 @@ mod tests {
         assert!(!loaded.advanced_view.load(Ordering::Relaxed));
         loaded.deserialize_fields(&saved);
         assert!(loaded.advanced_view.load(Ordering::Relaxed));
+    }
+
+    /// Sets every parameter a preset sets, the way a host does.
+    fn load(params: &CompressorParams, preset: &presets::Preset) {
+        for (id, ptr, _) in params.param_map() {
+            // SAFETY: the parameters outlive the call, and nothing else reads them meanwhile.
+            unsafe {
+                if let Some(t) = preset.target(&id, ptr) {
+                    ptr._internal_set_normalized_value(t);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn nan_free_through_every_preset() {
+        for preset in &presets::PRESETS {
+            let params = CompressorParams::default();
+            load(&params, preset);
+            for p in [&params.threshold, &params.makeup, &params.mix, &params.link] {
+                p.smoothed.reset(p.value());
+            }
+            let mut compressor = Compressor::new(48_000.0);
+            let mut deepest = 0.0f32;
+            let mut out = [0.0; 2];
+            // A loud tone with bursts and silences, so every preset compresses and releases.
+            for i in 0..96_000 {
+                let burst = if (i / 6_000) % 2 == 0 { 1.0 } else { 0.05 };
+                let x = burst * (i as f32 * 0.03).sin();
+                compressor.set(&params.next_settings());
+                let frame = compressor.process(&[x, -0.5 * x], &[x, -0.5 * x], &mut out);
+                assert!(out.iter().all(|v| v.is_finite()), "{}: {out:?} at {i}", preset.name);
+                deepest = deepest.min(frame.gain_reduction_db);
+            }
+            assert!(deepest < -1.0, "{} never compresses: {deepest} dB", preset.name);
+        }
+    }
+
+    #[test]
+    fn presets_name_real_parameters_in_range() {
+        let params = CompressorParams::default();
+        let map = params.param_map();
+        let names: Vec<_> = presets::PRESETS.iter().map(|p| p.name).collect();
+        let unique: std::collections::BTreeSet<_> = names.iter().collect();
+        assert_eq!(names.len(), unique.len(), "{names:?}");
+        for preset in &presets::PRESETS {
+            for &(id, plain) in preset.values {
+                assert!(!presets::KEPT.contains(&id), "{}: sets kept {id}", preset.name);
+                let (_, ptr, _) = map
+                    .iter()
+                    .find(|(i, _, _)| i == id)
+                    .unwrap_or_else(|| panic!("{}: no parameter {id}", preset.name));
+                let back = unsafe { ptr.preview_plain(ptr.preview_normalized(plain)) };
+                assert!((back - plain).abs() <= plain.abs() * 1e-3 + 1e-3, "{}: {id} = {plain} comes back as {back}", preset.name);
+            }
+        }
+    }
+
+    #[test]
+    fn an_applied_preset_is_recognised_until_a_knob_moves() {
+        let params = CompressorParams::default();
+        assert!(presets::current(&params).is_none());
+        for preset in &presets::PRESETS {
+            load(&params, preset);
+            assert_eq!(presets::current(&params).map(|p| p.name), Some(preset.name));
+            // The kept controls don't count.
+            set_plain(&params.sidechain, true);
+            set_plain(&params.listen, true);
+            assert_eq!(presets::current(&params).map(|p| p.name), Some(preset.name));
+        }
+        set_plain(&params.threshold, -33.3);
+        assert!(presets::current(&params).is_none());
     }
 
     #[test]
