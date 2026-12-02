@@ -1,12 +1,13 @@
 use nice_plug::prelude::*;
 use nice_plug_egui::EguiEditorState;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 pub mod compressor;
 pub mod dynamics;
 mod editor;
 pub mod presets;
+pub mod user_presets;
 
 use compressor::{Compressor, Settings, MAX_CHANNELS, MAX_LOOKAHEAD_MS};
 use dynamics::detector::Detection;
@@ -86,6 +87,10 @@ pub struct CompressorParams {
     /// the session but not a parameter: it changes nothing in the sound.
     #[persist = "advanced_view"]
     pub advanced_view: Arc<AtomicBool>,
+    /// The user preset last loaded or saved, so the menu still shows it after the editor or
+    /// the project is reopened (ADR 0015). Not a parameter: it isn't part of the sound.
+    #[persist = "user-preset"]
+    pub user_preset: Arc<RwLock<String>>,
     #[id = "threshold"]
     pub threshold: FloatParam,
     /// 1:1 up to [`RATIO_INFINITE`], which is ∞:1.
@@ -174,6 +179,7 @@ impl Default for CompressorParams {
     fn default() -> Self {
         Self {
             advanced_view: Arc::new(AtomicBool::new(false)),
+            user_preset: Arc::new(RwLock::new(String::new())),
             threshold: FloatParam::new("Threshold", -18.0, FloatRange::Linear { min: -60.0, max: 0.0 })
                 .with_smoother(SmoothingStyle::Linear(20.0))
                 .with_step_size(0.1)
