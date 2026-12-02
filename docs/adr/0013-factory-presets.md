@@ -22,3 +22,7 @@ A PRESET menu in the header, next to SIMPLE and ADVANCED so it shows in both vie
 - A new parameter goes back to its default whenever a preset is applied. Give it a value in the presets that need one, or add it to `KEPT`.
 - `nan_free_through_every_preset`, `presets_name_real_parameters_in_range` and `an_applied_preset_is_recognised_until_a_knob_moves` cover the presets; how they sound still needs listening to.
 - The menu isn't saved: it's worked out from the parameters, so a session reopens on the preset it still matches.
+
+## User presets
+
+Saving the current settings as a preset of your own, and loading or deleting it, sits in the same menu. It's described in [ADR 0015](0015-user-presets.md). User presets are JSON files in the Documents folder rather than part of this list, and they follow the same rules: the `KEPT` controls are left alone and missing parameters go back to their defaults.

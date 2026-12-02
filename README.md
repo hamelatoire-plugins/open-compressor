@@ -16,6 +16,11 @@ on macOS), written in Rust with [nice-plug](https://codeberg.org/RustAudio/nice-
   Parallel Smash, Bass Control, Gentle Master and Peak Catcher. A preset sets every control
   except the external sidechain and SC listen, goes through the host so it can be undone, and
   the menu shows "Custom" once you move a knob.
+- **User presets** in the same menu: Save the current settings under a name, load them later
+  and delete them. They're JSON files in `Documents\Hamelatoire\Open Compressor\Presets` on
+  Windows and Linux (`~/Library/Audio/Presets/Hamelatoire/Open Compressor/Presets` on macOS),
+  so you can copy or share them. The Folder button opens the folder. See
+  [ADR 0015](docs/adr/0015-user-presets.md).
 - **Threshold** from -60 to 0 dB, **Ratio** from 1:1 to **∞:1**, and a **soft Knee** up to
   24 dB wide.
 - **Attack** from 0.05 to 250 ms and **Release** from 5 ms to 2.5 s, or **Auto release**,
@@ -148,8 +153,9 @@ compression, the peak and RMS detectors on sines, the stereo link, the sidechain
 response, that a steady tone settles on the curve, that the reported latency matches the
 lookahead and that dry and compressed sound are delayed alike, that lookahead catches the start
 of a burst, the dry/wet mix, the external sidechain, auto makeup, that processing never
-allocates, and that every factory preset names real parameters in range, compresses without
-NaNs and is recognised until a knob moves.
+allocates, that every factory preset names real parameters in range, compresses without
+NaNs and is recognised until a knob moves, and that user presets save, load and delete as JSON
+files, skipping files they can't read.
 
 ## Releases
 
