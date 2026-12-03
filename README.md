@@ -140,6 +140,26 @@ To build the package yourself on a Mac, bundle the plugin and the Audio Unit as 
 `./installer/macos/build.sh`. It writes the package to `target/installer/`. See
 [ADR 0014](docs/adr/0014-macos-installer-with-pkgbuild.md).
 
+### Installing on Linux with a package
+
+Download the package for your distribution from the
+[latest release](https://github.com/hamelatoire-plugins/open-compressor/releases/latest):
+
+- Debian and Ubuntu: `open-compressor-<version>-linux-amd64.deb`, with `sudo apt install ./<file>`
+- Fedora: `open-compressor-<version>-linux-x86_64.rpm`, with `sudo dnf install ./<file>`
+- Arch: `open-compressor-<version>-linux-x86_64.pkg.tar.zst`, with `sudo pacman -U ./<file>`
+
+The packages install the plugin system-wide, to `/usr/lib/vst3/Compressor.vst3` and
+`/usr/lib/clap/Compressor.clap`, which hosts scan by default. Install a newer one to update, and
+remove it with your package manager (`open-compressor`). The packages aren't signed yet.
+
+Without root, copy `Compressor.vst3` to `~/.vst3` and `Compressor.clap` to `~/.clap` from the zip
+instead. If you have both, your host may list the plugin twice.
+
+To build the packages yourself, bundle the plugin, then run `./installer/linux/build.sh`. It
+builds each format whose tool is installed (`dpkg-deb`, `rpmbuild`, `makepkg`) and writes them to
+`target/installer/`. See [ADR 0016](docs/adr/0016-linux-packages.md).
+
 ## Tests
 
 ```sh
