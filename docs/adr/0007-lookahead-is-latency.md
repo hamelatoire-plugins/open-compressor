@@ -1,5 +1,5 @@
 ---
-status: accepted (built)
+status: accepted (built), when the latency changes is superseded by ADR 0017
 ---
 
 # Lookahead delays the audio and is reported as latency

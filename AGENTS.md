@@ -19,14 +19,15 @@ Check changes to the editor in a host or the standalone, since the tests only co
 - `src/lib.rs`: parameters, the sidechain bus, latency reporting and what the editor reads. `src/editor.rs`: the window, with its simple and advanced views (ADR 0012). A new control goes in one view or the other; an advanced-only one also goes in `CompressorParams::hidden_changes`.
 - `src/presets.rs`: the factory presets and the menu's logic (ADR 0013). A new parameter goes back to its default when a preset is applied; give it a value in the presets that need one, or add it to `KEPT` if presets should leave it alone.
 - `src/user_presets.rs`: user presets as JSON files (ADR 0015), copied unchanged from Open Lo-fi, which is the reference. Don't edit it here: a fix goes to Open Lo-fi and is copied to every plugin. The editor's `PresetMenu` and the `user-preset` persist field are the only plugin-side parts.
+- `src/host_tests.rs`: the plugin driven as a host drives it (ADRs 0017 and 0018). `src/update_check.rs`: the opt-in update notice (ADR 0019). `src/accessibility.rs`: keyboard steps and contrast arithmetic (ADR 0021); a new knob or switch needs the keyboard and screen-reader handling in `src/editor.rs`.
 - `installer/linux/build.sh`: the Linux packages (.deb, .rpm and Arch, ADR 0016) that install the plugins system-wide to `/usr/lib/vst3` and `/usr/lib/clap`. Its dependency lists must match the table in ADR 0016; a change to one goes to all three formats.
 
 ## Rules the code depends on
 
 - **Real-time safe `process`:** allocate every buffer in `Compressor::new`, and never lock on the audio thread. `assert_process_allocs` fails debug builds that allocate in `process`, and `processing_never_allocates` makes the same check in the tests; keep it passing.
-- **The latency is the lookahead** (ADR 0007): the plugin reports it whenever it changes. Anything else that delays the audio must be added to `Compressor::latency`.
+- **The latency is the lookahead** (ADR 0007), reported only from `activate()` (ADR 0017): `process` never changes it, and a new Lookahead asks the host to restart. Anything else that delays the audio must be added to `Compressor::latency`.
 - **The curve the editor draws is the one applied:** both use `GainComputer`, and `static_curve_matches_the_formula` checks it against the published formula.
-- **Saved identities are permanent:** hosts save the parameter `#[id]`s, the `DetectionParam` variant `#[id]`s, the `advanced_view` and `user-preset` persist keys (ADRs 0012 and 0015), the user preset files' `plugin` ID, `CLAP_ID`, `VST3_CLASS_ID`, the AU's manufacturer and subtype codes in `au/CMakeLists.txt` (ADR 0011), the installer's `AppId` (ADR 0010) and the macOS package identifiers (ADR 0014). Renaming one breaks every saved session or install, so add new ones beside the old ones.
+- **Saved identities are permanent:** hosts save the parameter `#[id]`s, the `DetectionParam` variant `#[id]`s, the `advanced_view` and `user-preset` persist keys (ADRs 0012 and 0015), the user preset files' `plugin` ID, `CLAP_ID`, `VST3_CLASS_ID`, the AU and AUv3 manufacturer, subtype and bundle identifiers in `au/CMakeLists.txt` (ADRs 0011 and 0020), the installer's `AppId` (ADR 0010) and the macOS package identifiers (ADR 0014). Renaming one breaks every saved session or install, so add new ones beside the old ones.
 - **GPL-3.0-or-later:** the project's licence (ADR 0002). A new dependency needs a GPL-compatible licence.
 
 ## Pull requests

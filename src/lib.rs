@@ -5,17 +5,21 @@ use std::sync::{Arc, RwLock};
 
 pub mod compressor;
 pub mod dynamics;
+pub mod accessibility;
 mod editor;
 pub mod presets;
+pub mod update_check;
 pub mod user_presets;
 
-use compressor::{Compressor, Settings, MAX_CHANNELS, MAX_LOOKAHEAD_MS};
+use compressor::{lookahead_samples, Compressor, Settings, MAX_CHANNELS, MAX_LOOKAHEAD_MS};
 use dynamics::detector::Detection;
 use dynamics::gain_computer::GainComputer;
 use dynamics::{gain_to_db, FLOOR_DB};
 
 /// How many points the gain reduction history keeps: one every 10 ms, so about 4 seconds.
 pub const GRAPH_LENGTH: usize = 400;
+/// How long Lookahead has to hold still before the host is asked to restart the plugin.
+const LOOKAHEAD_SETTLE_SECONDS: f32 = 0.5;
 /// Ratio values at or above this are ∞:1.
 pub const RATIO_INFINITE: f32 = 40.0;
 
@@ -34,6 +38,9 @@ pub struct Shared {
     pub sidechain_connected: AtomicBool,
     /// The latency of the lookahead, in seconds.
     pub latency_seconds: AtomicF32,
+    /// Whether Lookahead is set to something other than what's running, which takes a restart
+    /// by the host (ADR 0017).
+    pub lookahead_pending: AtomicBool,
     /// The input's peak and the deepest gain reduction for each 10 ms, in rings that
     /// `graph_head` points one past the end of.
     pub graph_input: Box<[AtomicF32]>,
@@ -52,6 +59,7 @@ impl Default for Shared {
             channels: AtomicUsize::new(2),
             sidechain_connected: AtomicBool::new(false),
             latency_seconds: AtomicF32::new(0.0),
+            lookahead_pending: AtomicBool::new(false),
             graph_input: (0..GRAPH_LENGTH).map(|_| floor()).collect(),
             graph_reduction: (0..GRAPH_LENGTH).map(|_| AtomicF32::new(0.0)).collect(),
             graph_head: AtomicUsize::new(0),
@@ -287,6 +295,13 @@ pub struct OpenCompressor {
     /// Created in `activate()`, once the sample rate is known.
     compressor: Option<Compressor>,
     sample_rate: f32,
+    /// The lookahead that's running, fixed in `activate()` with the latency it adds (ADR 0017).
+    lookahead_ms: f32,
+    /// A different lookahead the knob asks for, in samples, and for how many samples it has.
+    wanted_lookahead: usize,
+    wanted_for: usize,
+    /// The lookahead, in samples, the host has been asked to restart for.
+    restart_requested: usize,
     /// The input's peak and the deepest gain reduction since the last graph point, and how
     /// many samples they cover.
     graph_input: f32,
@@ -302,6 +317,10 @@ impl Default for OpenCompressor {
             shared: Arc::new(Shared::default()),
             compressor: None,
             sample_rate: 48_000.0,
+            lookahead_ms: 0.0,
+            wanted_lookahead: 0,
+            wanted_for: 0,
+            restart_requested: 0,
             graph_input: 0.0,
             graph_reduction: 0.0,
             graph_count: 0,
@@ -312,6 +331,27 @@ impl Default for OpenCompressor {
 impl OpenCompressor {
     fn publish_latency(&self, samples: usize) {
         self.shared.latency_seconds.store(samples as f32 / self.sample_rate, Ordering::Relaxed);
+    }
+
+    /// Asks the host to restart the plugin once Lookahead has settled on a value other than the
+    /// running one, since the latency may only change in `activate()` (ADR 0017). Waiting for it
+    /// to settle keeps a knob drag from restarting the plugin over and over.
+    fn follow_lookahead(&mut self, block: usize, running: usize, context: &mut impl ProcessContext<Self>) {
+        let wanted = lookahead_samples(self.params.lookahead.value(), self.sample_rate);
+        self.shared.lookahead_pending.store(wanted != running, Ordering::Relaxed);
+        if wanted != self.wanted_lookahead {
+            self.wanted_lookahead = wanted;
+            self.wanted_for = 0;
+        }
+        if wanted == running {
+            self.restart_requested = running;
+        } else if wanted != self.restart_requested {
+            self.wanted_for += block;
+            if self.wanted_for >= (self.sample_rate * LOOKAHEAD_SETTLE_SECONDS) as usize {
+                self.restart_requested = wanted;
+                context.request_restart();
+            }
+        }
     }
 }
 
@@ -366,7 +406,12 @@ impl Plugin for OpenCompressor {
     ) -> bool {
         self.sample_rate = buffer_config.sample_rate;
         let mut compressor = Compressor::new(self.sample_rate);
+        self.lookahead_ms = self.params.lookahead.value();
         compressor.set(&self.params.next_settings());
+        self.wanted_lookahead = compressor.latency();
+        self.restart_requested = compressor.latency();
+        self.wanted_for = 0;
+        self.shared.lookahead_pending.store(false, Ordering::Relaxed);
         context.set_latency_samples(compressor.latency() as u32);
         self.publish_latency(compressor.latency());
         self.compressor = Some(compressor);
@@ -392,7 +437,6 @@ impl Plugin for OpenCompressor {
         };
         let params = self.params.clone();
         let shared = self.shared.clone();
-        let latency = compressor.latency();
         let graph_block = (self.sample_rate / 100.0) as usize;
 
         let sidechain = aux.inputs.first().map(|b| b.as_slice_immutable()).filter(|s| !s.is_empty());
@@ -410,7 +454,9 @@ impl Plugin for OpenCompressor {
         let mut deepest = 0.0f32;
         let mut level = FLOOR_DB;
         for (i, mut samples) in buffer.iter_samples().enumerate() {
-            compressor.set(&params.next_settings());
+            let mut settings = params.next_settings();
+            settings.lookahead_ms = self.lookahead_ms;
+            compressor.set(&settings);
             let channels = samples.len().min(MAX_CHANNELS);
             for c in 0..channels {
                 input[c] = samples.get_mut(c).copied().unwrap_or(0.0);
@@ -453,10 +499,7 @@ impl Plugin for OpenCompressor {
             }
         }
 
-        if compressor.latency() != latency {
-            context.set_latency_samples(compressor.latency() as u32);
-            self.publish_latency(compressor.latency());
-        }
+        self.follow_lookahead(buffer.samples(), compressor.latency(), context);
         for c in 0..MAX_CHANNELS {
             store_max(&shared.input_peak[c], gain_to_db(in_peak[c]));
             store_max(&shared.output_peak[c], gain_to_db(out_peak[c]));
@@ -490,6 +533,9 @@ impl Vst3Plugin for OpenCompressor {
 
 nice_export_clap!(OpenCompressor);
 nice_export_vst3!(OpenCompressor);
+
+#[cfg(test)]
+mod host_tests;
 
 #[cfg(test)]
 mod tests {

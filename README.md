@@ -1,7 +1,7 @@
 # Open Compressor
 
 A compressor in the style of a stock DAW compressor, in VST3 and CLAP formats (plus Audio Unit
-on macOS), written in Rust with [nice-plug](https://codeberg.org/RustAudio/nice-plug) and egui.
+and AUv3 on macOS), written in Rust with [nice-plug](https://codeberg.org/RustAudio/nice-plug) and egui.
 
 <img src="docs/screenshots/plugin.png" alt="Open Compressor's simple view compressing a drum loop: the transfer curve with a 4:1 soft knee and the level dot on it, four seconds of gain reduction under the input level, input, gain reduction and output meters, and one row of knobs (threshold, ratio, attack, release, makeup, mix) with the auto release and auto makeup switches" width="760">
 
@@ -31,7 +31,11 @@ on macOS), written in Rust with [nice-plug](https://codeberg.org/RustAudio/nice-
 - **Stereo link** from 0 % (each side on its own) to 100 % (the same gain reduction on both).
 - An **external sidechain** input (route a track to it in your host), with a **sidechain
   high-pass filter** from 20 Hz to 1 kHz and **SC listen** to hear it.
-- **Lookahead** up to 10 ms, reported to the host as latency.
+- **Lookahead** up to 10 ms, reported to the host as latency. A new value takes effect when the host
+  restarts the plugin, which it is asked to do ([ADR 0017](docs/adr/0017-latency-changes-only-in-activate.md)).
+- An **update notice**, off until you turn it on in the Updates menu
+  ([ADR 0019](docs/adr/0019-update-notice.md)). It never downloads or installs anything.
+- **Keyboard control:** Tab to a knob, then arrows or Page Up and Down (Shift for fine steps).
 - A **transfer curve** with the detector's level moving along it (drag it up or down to set the
   threshold), **input and output meters**, a **gain reduction meter** and a four-second
   **gain reduction graph** over the input's level.
@@ -75,6 +79,10 @@ hosts that only load Audio Units. It's the CLAP wrapped with
 on its own. To build it on a Mac, run `./au/build.sh` after
 `cargo xtask bundle-universal compressor --release`. CI checks it with Apple's `auval`.
 
+`./au/build-auv3.sh` also builds `Compressor AUv3.app`, the AUv3 version (needs Xcode). Put it in
+`/Applications` and open it once so macOS lists it
+([ADR 0020](docs/adr/0020-auv3-through-clap-wrapper.md)).
+
 The macOS builds aren't signed, so macOS blocks them at first. After copying them to
 `~/Library/Audio/Plug-Ins/VST3`, `~/Library/Audio/Plug-Ins/CLAP` and
 `~/Library/Audio/Plug-Ins/Components`, clear the quarantine flag with
@@ -89,7 +97,7 @@ cargo run --release --bin compressor-standalone -- --input-device ""
 An empty `--input-device` lists the available inputs. Pass one of the names to compress it. If
 WASAPI complains about the buffer size, pass `--sample-rate` and `--period-size` to match the
 interface, such as `--sample-rate 44100 --period-size 1024`. The standalone can't report its
-latency, so with lookahead its output is late, and its CPAL backends have no sidechain input.
+latency or restart itself, so it runs without lookahead, and its CPAL backends have no sidechain input.
 
 ### Installing on Windows with the wizard
 
@@ -115,7 +123,7 @@ It writes the installer to `target/installer/`.
 Download `open-compressor-<version>-macos.pkg` from the
 [latest release](https://github.com/hamelatoire-plugins/open-compressor/releases/latest) and open it.
 Choose **Customize** to untick formats. The plugin (universal: Apple Silicon and Intel) goes to
-`/Library/Audio/Plug-Ins/VST3`, `.../CLAP` and `.../Components` (the Audio Unit),
+`/Library/Audio/Plug-Ins/VST3`, `.../CLAP` `.../Components` (the Audio Unit), and the AUv3 app to `/Applications`,
 so the installer asks for an administrator password. Open a newer one to update.
 
 The package isn't signed or notarized yet, so macOS refuses to open it at first:
@@ -133,7 +141,7 @@ delete its bundles from the folders above, then forget its receipts:
 
 ```sh
 pkgutil --pkgs | grep com.hamelatoire.open-compressor
-sudo pkgutil --forget com.hamelatoire.open-compressor.vst3   # and .clap, .au
+sudo pkgutil --forget com.hamelatoire.open-compressor.vst3   # and .clap, .au, .auv3
 ```
 
 To build the package yourself on a Mac, bundle the plugin and the Audio Unit as above, then run
@@ -189,7 +197,7 @@ label to the pull request before merging it:
 | `release:major` | 0.1.4 → 1.0.0   |
 
 A merge without one of these labels publishes nothing. The release has the VST3 and CLAP
-bundles for Windows, Linux and macOS attached, the Audio Unit in the macOS zip, and the Windows and macOS
+bundles for Windows, Linux and macOS attached, the Audio Units in the macOS zip, and the Windows and macOS
 installers. To publish a specific version, push a tag such as `v0.2.0`. See
 [ADR 0009](docs/adr/0009-release-label-on-the-pull-request.md).
 

@@ -1,6 +1,8 @@
+use crate::accessibility::key_step;
 use crate::compressor::auto_makeup_db;
 use crate::dynamics::FLOOR_DB;
 use crate::presets::{current, KEPT, PRESETS};
+use crate::update_check::{self, Notice, Updates};
 use crate::user_presets::{Factory, PresetMenu};
 use crate::{CompressorParams, DetectionParam, OpenCompressor, Shared, GRAPH_LENGTH};
 use egui::{self, Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Shape, Stroke, Vec2};
@@ -26,7 +28,7 @@ const REDUCTION: Color32 = Color32::from_rgb(240, 130, 70);
 const LEVEL: Color32 = Color32::from_rgb(90, 200, 130);
 const HOT: Color32 = Color32::from_rgb(235, 80, 70);
 const WAVE: Color32 = Color32::from_rgb(120, 132, 148);
-const DIM: Color32 = Color32::from_gray(80);
+const DIM: Color32 = Color32::from_gray(136);
 
 const WINDOW_SIZE: LogicalSize<f32> = LogicalSize::new(980.0, 600.0);
 const MIN_SIZE: LogicalSize<f32> = LogicalSize::new(900.0, 560.0);
@@ -60,6 +62,7 @@ pub fn create(
             presets: PresetMenu::new(OpenCompressor::NAME, OpenCompressor::CLAP_ID, &KEPT, params.user_preset.clone()),
             params,
             shared,
+            updates: Updates::new(),
             gui: None,
             meters: Meters::default(),
         },
@@ -102,6 +105,8 @@ pub struct CompressorEditor {
     meters: Meters,
     /// The preset menu, with the user presets (ADR 0015).
     presets: PresetMenu,
+    /// The opt-in update check (ADR 0019).
+    updates: Updates,
 }
 
 impl NiceEguiApp for CompressorEditor {
@@ -118,6 +123,7 @@ impl NiceEguiApp for CompressorEditor {
         ctx.set_global_style(style);
         self.gui = Some(gui);
         self.presets.refresh();
+        self.updates.start();
         Ok(())
     }
 
@@ -140,7 +146,7 @@ impl NiceEguiApp for CompressorEditor {
             .min_size(Vec2::new(MIN_SIZE.width, MIN_SIZE.height))
             .show(ui, |ui| {
                 egui::Frame::default().inner_margin(10.0).show(ui, |ui| {
-                    top_bar(ui, gui, params, shared, &mut self.presets);
+                    top_bar(ui, gui, params, shared, &mut self.presets, &mut self.updates);
                     ui.add_space(6.0);
 
                     let full = ui.available_rect_before_wrap();
@@ -161,6 +167,7 @@ impl NiceEguiApp for CompressorEditor {
 
                     transfer_curve(ui, setter, curve_rect, params, shared);
                     history_graph(ui, graph_rect, shared);
+                    status(ui, graph_rect, params, shared);
                     level_meters(ui, meters_rect, meters, shared);
                     knobs(ui, setter, knobs_rect, params, advanced);
                     if advanced {
@@ -179,44 +186,113 @@ fn set<P: Param>(setter: &ParamSetter, param: &P, value: P::Plain) {
     setter.end_set_parameter(param);
 }
 
-fn top_bar(ui: &mut egui::Ui, gui: &GuiContext, params: &CompressorParams, shared: &Shared, presets: &mut PresetMenu) {
+fn top_bar(ui: &mut egui::Ui, gui: &GuiContext, params: &CompressorParams, shared: &Shared, presets: &mut PresetMenu, updates: &mut Updates) {
     ui.horizontal(|ui| {
         ui.label(RichText::new("OPEN COMPRESSOR").size(17.0).strong().color(Color32::from_gray(225)));
-        ui.add_space(20.0);
+        ui.add_space(10.0);
         let advanced = params.advanced_view.load(Ordering::Relaxed);
         for (text, value, hover) in [
             ("SIMPLE", false, "The main controls only. The hidden ones keep working as set"),
             ("ADVANCED", true, "Every control: knee, detection, stereo link, lookahead and the sidechain"),
         ] {
-            if ui.add_sized([84.0, 22.0], egui::Button::selectable(advanced == value, text)).on_hover_text(hover).clicked() {
+            if ui.add_sized([76.0, 22.0], egui::Button::selectable(advanced == value, text)).on_hover_text(hover).clicked() {
                 params.advanced_view.store(value, Ordering::Relaxed);
             }
         }
-        ui.add_space(20.0);
+        ui.add_space(4.0);
         ui.label(RichText::new("PRESET").color(LABEL));
         let factory: Vec<Factory> = PRESETS.iter().map(|p| Factory { name: p.name, description: p.description }).collect();
         let selected = current(params).and_then(|c| PRESETS.iter().position(|p| p.name == c.name));
         if let Some(preset) = presets.ui(ui, params, gui, &factory, selected).and_then(|i| PRESETS.get(i)) {
             preset.apply(params, gui);
         }
+        update_menu(ui, updates);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let latency_ms = shared.latency_seconds.load(Ordering::Relaxed) * 1000.0;
-            let latency = if latency_ms > 0.0 { format!("{latency_ms:.1} ms latency") } else { "no latency".to_owned() };
+            let latency = if latency_ms > 0.0 { format!("{latency_ms:.1} ms") } else { "0 ms".to_owned() };
             ui.label(RichText::new(latency).color(LABEL))
-                .on_hover_text("Lookahead delays the sound. Your host delays the other tracks to match.");
-            ui.add_space(16.0);
-            if params.sidechain.value() {
-                let connected = shared.sidechain_connected.load(Ordering::Relaxed);
-                let (text, color) = if connected {
-                    ("Sidechain: external", ACCENT)
-                } else {
-                    ("Sidechain: external (nothing routed yet)", REDUCTION)
-                };
-                ui.label(RichText::new(text).color(color))
-                    .on_hover_text("Route a track to this plugin's sidechain input in your host");
-            }
+                .on_hover_text("Latency. Lookahead delays the sound, and your host delays the other tracks to match.");
         });
     });
+}
+
+/// The update menu (ADR 0019): the notice when a newer release is out, and the opt-in
+/// setting. The text says what is sent. Nothing is downloaded or installed.
+fn update_menu(ui: &mut egui::Ui, updates: &mut Updates) {
+    let notice: Option<Notice> = updates.visible();
+    let label = match &notice {
+        Some(_) => RichText::new("New version").color(REDUCTION).strong(),
+        None => RichText::new("Updates"),
+    };
+    ui.menu_button(label, |ui| {
+        ui.set_min_width(260.0);
+        if let Some(n) = &notice {
+            ui.label(format!("{} is out.", n.tag));
+            if ui.button("Open release page").clicked() {
+                update_check::open_release_page(&n.url);
+            }
+            if ui.button("Skip this version").clicked() {
+                updates.skip(&n.tag);
+            }
+            if ui.button("Dismiss").clicked() {
+                updates.dismiss();
+            }
+            ui.separator();
+        }
+        let mut on = updates.state.enabled;
+        if ui.checkbox(&mut on, "Check for updates").changed() {
+            updates.set_enabled(on);
+        }
+        ui.label(RichText::new("Off by default. When on, at most once a day, it asks GitHub for the latest release. Sent: your IP address and this plugin's version. Nothing is downloaded or installed.").small());
+    });
+}
+
+/// Steps a focused control by the arrow and page keys (ADR 0021), and draws its focus ring.
+fn keyboard(ui: &egui::Ui, response: &egui::Response, setter: &ParamSetter, param: &FloatParam, ring: Rect) {
+    if !response.has_focus() {
+        return;
+    }
+    // Without this the arrows move the focus to the next control instead.
+    let filter = egui::EventFilter { horizontal_arrows: true, vertical_arrows: true, ..Default::default() };
+    ui.memory_mut(|m| m.set_focus_lock_filter(response.id, filter));
+    ui.painter().rect_stroke(ring, 6.0, Stroke::new(2.0, TEXT), egui::StrokeKind::Outside);
+    let delta = key_step(ui);
+    if delta == 0.0 {
+        return;
+    }
+    let now = param.unmodulated_normalized_value();
+    let mut next = (now + delta).clamp(0.0, 1.0);
+    // A fine step smaller than the parameter's own step still moves it by one.
+    if param.preview_plain(next) == param.preview_plain(now) {
+        next = if delta > 0.0 { param.next_normalized_step(now, true) } else { param.previous_normalized_step(now, true) };
+    }
+    set(setter, param, param.preview_plain(next));
+}
+
+/// What needs saying about the sound or the host, along the bottom of the graph, where there's
+/// room for it at any window size.
+fn status(ui: &mut egui::Ui, graph: Rect, params: &CompressorParams, shared: &Shared) {
+    let mut lines = Vec::new();
+    if shared.lookahead_pending.load(Ordering::Relaxed) {
+        lines.push((
+            "Lookahead: restart pending",
+            REDUCTION,
+            "The new Lookahead takes effect when the host restarts the plugin. If it doesn't by itself, turn the plugin off and on again.",
+        ));
+    }
+    if params.sidechain.value() {
+        let (text, color) = if shared.sidechain_connected.load(Ordering::Relaxed) {
+            ("Sidechain: external", ACCENT)
+        } else {
+            ("Sidechain: external (nothing routed yet)", REDUCTION)
+        };
+        lines.push((text, color, "Route a track to this plugin's sidechain input in your host"));
+    }
+    for (i, (text, color, hover)) in lines.into_iter().enumerate() {
+        let line = Rect::from_min_size(graph.left_bottom() + Vec2::new(44.0, -34.0 - 18.0 * i as f32), Vec2::new(graph.width() - 56.0, 18.0));
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(line));
+        child.label(RichText::new(text).color(color).background_color(GRAPH)).on_hover_text(hover);
+    }
 }
 
 /// The static curve, input level across and output level up, with the detector's level as a
@@ -243,6 +319,9 @@ fn transfer_curve(ui: &mut egui::Ui, setter: &ParamSetter, rect: Rect, params: &
     if response.drag_stopped() {
         setter.end_set_parameter(threshold);
     }
+
+    response.widget_info(|| egui::WidgetInfo::slider(true, threshold.value() as f64, "Threshold, on the transfer curve"));
+    keyboard(ui, &response, setter, threshold, rect.shrink(2.0));
 
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 6.0, GRAPH);
@@ -479,7 +558,10 @@ fn choice(ui: &mut egui::Ui, label: &str, hover: &str, options: [(&str, bool); 2
     ui.horizontal(|ui| {
         ui.add_sized([96.0, 22.0], egui::Label::new(RichText::new(label).color(TEXT))).on_hover_text(hover);
         for (i, (text, selected)) in options.into_iter().enumerate() {
-            if ui.add_sized([80.0, 22.0], egui::Button::selectable(selected, text)).on_hover_text(hover).clicked() && !selected {
+            let response = ui.add_sized([80.0, 22.0], egui::Button::selectable(selected, text)).on_hover_text(hover);
+            // "ON" alone says nothing to a screen reader, so name what it switches.
+            response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, format!("{label}: {text}")));
+            if response.clicked() && !selected {
                 pick(i);
             }
         }
@@ -519,6 +601,8 @@ fn knob(ui: &mut egui::Ui, setter: &ParamSetter, param: &FloatParam, label: &str
     if response.drag_stopped() {
         setter.end_set_parameter(param);
     }
+    response.widget_info(|| egui::WidgetInfo::slider(enabled, param.value() as f64, format!("{label}, {param}")));
+    keyboard(ui, &response, setter, param, knob_rect);
 
     let painter = ui.painter();
     let centre = knob_rect.center();
@@ -564,4 +648,39 @@ fn knob(ui: &mut egui::Ui, setter: &ParamSetter, param: &FloatParam, label: &str
         FontId::proportional(12.0),
         if enabled { LABEL } else { DIM },
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::accessibility::{contrast, delta_e, simulate, smallest_grey_for};
+
+    fn rgb(c: Color32) -> [u8; 3] {
+        [c.r(), c.g(), c.b()]
+    }
+
+    #[test]
+    fn text_colours_pass_aa_on_every_panel() {
+        let panels = [BACKGROUND, PANEL, GRAPH].map(rgb);
+        for (name, colour) in [("LABEL", LABEL), ("TEXT", TEXT), ("DIM", DIM), ("ACCENT", ACCENT), ("REDUCTION", REDUCTION)] {
+            for panel in panels {
+                let ratio = contrast(rgb(colour), panel);
+                assert!(ratio >= 4.5, "{name} on {panel:?}: {ratio:.2}");
+            }
+        }
+        // DIM stays as quiet as it can while still passing.
+        assert_eq!(smallest_grey_for(4.5, &panels), Some(DIM.r()));
+    }
+
+    /// The pairs that mean different things: the dot above or below the threshold, and a knob
+    /// filled up or down from zero.
+    #[test]
+    fn colours_that_mean_different_things_differ_for_colour_blind_eyes() {
+        for (a, b) in [(LEVEL, REDUCTION), (ACCENT, REDUCTION)] {
+            for kind in ["protan", "deutan", "tritan"] {
+                let d = delta_e(simulate(rgb(a), kind), simulate(rgb(b), kind));
+                assert!(d > 15.0, "{kind}: {d:.1}");
+            }
+        }
+    }
 }
