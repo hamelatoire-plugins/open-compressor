@@ -1,8 +1,8 @@
 # Open Compressor
 
-Open Compressor's source is now in [open-plugins](https://github.com/hamelatoire-plugins/open-plugins/tree/main/plugins/open-compressor), with the rest of the family. This repository keeps its releases.
+Open Compressor's source is now in [open-plugins](https://github.com/hamelatoire-plugins/open-plugins/tree/main/plugins/open-compressor), with the rest of the family. This repository is archived. It keeps the releases up to the last one made here; newer ones are in open-plugins.
 
-- **Download:** [the latest release](https://github.com/hamelatoire-plugins/open-compressor/releases/latest)
+- **Download:** [the latest release](https://hamelatoire-plugins.github.io/open-compressor/#download)
 - **Website:** [hamelatoire-plugins.github.io/open-compressor](https://hamelatoire-plugins.github.io/open-compressor/)
 - **Report a problem:** [open-plugins issues](https://github.com/hamelatoire-plugins/open-plugins/issues)
 - **The source before it moved:** [the `history` branch](https://github.com/hamelatoire-plugins/open-compressor/tree/history)
